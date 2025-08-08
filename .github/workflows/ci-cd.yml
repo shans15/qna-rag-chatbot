@@ -1,0 +1,156 @@
+name: CI/CD Pipeline
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  test:
+    name: Test
+    runs-on: ubuntu-latest
+    
+    steps:
+    - uses: actions/checkout@v3
+    
+    - name: Set up Python
+      uses: actions/setup-python@v4
+      with:
+        python-version: '3.9'
+        cache: 'pip'
+    
+    - name: Install dependencies
+      run: |
+        python -m pip install --upgrade pip
+        pip install -r requirements.txt
+        pip install pytest pytest-cov flake8 black isort mypy
+    
+    - name: Lint with flake8
+      run: |
+        flake8 backend/ --count --select=E9,F63,F7,F82 --show-source --statistics
+    
+    - name: Check formatting with black
+      run: |
+        black --check backend/
+    
+    - name: Check imports with isort
+      run: |
+        isort --check-only --profile black backend/
+    
+    - name: Type check with mypy
+      run: |
+        mypy backend/
+    
+    - name: Test with pytest
+      run: |
+        pytest backend/ --cov=backend --cov-report=xml
+    
+    - name: Upload coverage to Codecov
+      uses: codecov/codecov-action@v3
+      with:
+        file: ./coverage.xml
+        fail_ci_if_error: false
+    
+    - name: Set up Node.js
+      uses: actions/setup-node@v3
+      with:
+        node-version: '18'
+        cache: 'npm'
+        cache-dependency-path: frontend/package-lock.json
+    
+    - name: Install frontend dependencies
+      run: |
+        cd frontend
+        npm ci
+    
+    - name: Lint frontend
+      run: |
+        cd frontend
+        npm run lint
+    
+    - name: Test frontend
+      run: |
+        cd frontend
+        npm test -- --coverage
+  
+  build-and-push:
+    name: Build and Push Images
+    needs: test
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    
+    steps:
+    - uses: actions/checkout@v3
+    
+    - name: Configure AWS credentials
+      uses: aws-actions/configure-aws-credentials@v2
+      with:
+        aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+        aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+        aws-region: ${{ secrets.AWS_REGION }}
+    
+    - name: Login to Amazon ECR
+      id: login-ecr
+      uses: aws-actions/amazon-ecr-login@v1
+    
+    - name: Build and push backend image
+      uses: docker/build-push-action@v4
+      with:
+        context: .
+        file: backend/Dockerfile
+        push: true
+        tags: ${{ steps.login-ecr.outputs.registry }}/${{ secrets.ECR_REPOSITORY_BACKEND }}:latest
+    
+    - name: Build and push frontend image
+      uses: docker/build-push-action@v4
+      with:
+        context: .
+        file: frontend/Dockerfile
+        push: true
+        tags: ${{ steps.login-ecr.outputs.registry }}/${{ secrets.ECR_REPOSITORY_FRONTEND }}:latest
+  
+  deploy:
+    name: Deploy to EKS
+    needs: build-and-push
+    runs-on: ubuntu-latest
+    
+    steps:
+    - uses: actions/checkout@v3
+    
+    - name: Configure AWS credentials
+      uses: aws-actions/configure-aws-credentials@v2
+      with:
+        aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+        aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+        aws-region: ${{ secrets.AWS_REGION }}
+    
+    - name: Login to Amazon ECR
+      id: login-ecr
+      uses: aws-actions/amazon-ecr-login@v1
+    
+    - name: Update kubeconfig
+      run: |
+        aws eks update-kubeconfig --name ${{ secrets.EKS_CLUSTER_NAME }} --region ${{ secrets.AWS_REGION }}
+    
+    - name: Create OpenAI API Key secret
+      run: |
+        kubectl create secret generic rag-secrets \
+          --from-literal=openai-api-key=${{ secrets.OPENAI_API_KEY }} \
+          --dry-run=client -o yaml | kubectl apply -f -
+    
+    - name: Deploy to EKS
+      run: |
+        # Replace placeholders in Kubernetes manifests
+        export ECR_REPOSITORY_URI=${{ steps.login-ecr.outputs.registry }}
+        export OPENAI_API_KEY_BASE64=$(echo -n "${{ secrets.OPENAI_API_KEY }}" | base64)
+        
+        # Apply Kubernetes manifests
+        envsubst < kubernetes/backend-deployment.yaml | kubectl apply -f -
+        envsubst < kubernetes/frontend-deployment.yaml | kubectl apply -f -
+        kubectl apply -f kubernetes/ingress.yaml
+    
+    - name: Verify deployment
+      run: |
+        kubectl rollout status deployment/rag-backend
+        kubectl rollout status deployment/rag-frontend
